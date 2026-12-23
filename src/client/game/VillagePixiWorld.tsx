@@ -4,7 +4,7 @@ import {
   GameStartedPlayer,
   VillageGameSettings,
   VillagePlayerInput,
-} from "../shared/types.ts";
+} from "../../shared/types.ts";
 
 interface VillagePixiWorldProps {
   players: GameStartedPlayer[];

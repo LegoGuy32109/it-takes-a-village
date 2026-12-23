@@ -7,7 +7,7 @@
     "build": "bun scripts/build.ts",
     "check": "tsc",
     "test": "bun test ./tests/shared ./tests/server",
-    "e2e": "bun test --timeout 60000 ./tests/e2e"
+    "e2e": "bun run build && bun test --timeout 60000 ./tests/e2e"
   },
   "dependencies": {
     "pixi.js": "8.19.0",

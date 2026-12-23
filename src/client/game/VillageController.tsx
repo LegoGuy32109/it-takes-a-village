@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { VillagePlayerInput } from "../shared/types.ts";
-import { triggerLightTap } from "../shared/haptics.ts";
+import { VillagePlayerInput } from "../../shared/types.ts";
+import { triggerLightTap } from "../haptics.ts";
 
 interface VillageControllerProps {
   name: string;
