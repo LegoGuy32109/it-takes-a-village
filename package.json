@@ -1,0 +1,26 @@
+{
+  "name": "it-takes-a-village",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch main.ts",
+    "build": "bun scripts/build.ts",
+    "check": "tsc",
+    "test": "bun test ./tests/shared ./tests/server",
+    "e2e": "bun test --timeout 60000 ./tests/e2e"
+  },
+  "dependencies": {
+    "pixi.js": "8.19.0",
+    "preact": "10.29.2",
+    "qrcode-svg": "1.1.0",
+    "web-haptics": "0.0.6"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/qrcode-svg": "1.1.5",
+    "bun-plugin-tailwind": "0.1.2",
+    "playwright": "1.66.1",
+    "tailwindcss": "4.3.0",
+    "typescript": "6.0.3"
+  }
+}

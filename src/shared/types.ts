@@ -150,49 +150,6 @@ export type ControllerRealtimeEnvelope =
   | ControllerEnvelope
   | HealthPongEnvelope;
 
-export interface SignalPeerInfo {
-  clientId: string;
-  kind: "display" | "controller";
-  role?: ControllerRole;
-}
-
-export type SignalServerMessage =
-  | {
-    type: "signal_ready";
-    sessionId: string;
-    role: VillageClientRole;
-    peers: SignalPeerInfo[];
-  }
-  | {
-    type: "peer_joined";
-    peer: SignalPeerInfo;
-  }
-  | {
-    type: "peer_left";
-    clientId: string;
-  }
-  | {
-    type: "signal";
-    fromClientId: string;
-    payload: RTCIceCandidateInit | RTCSessionDescriptionInit;
-  }
-  | {
-    type: "error";
-    error: string;
-  };
-
-export type SignalClientMessage =
-  | {
-    type: "register_room";
-    sessionId: string;
-    joinCode: string;
-  }
-  | {
-    type: "signal";
-    targetClientId: string;
-    payload: RTCIceCandidateInit | RTCSessionDescriptionInit;
-  };
-
 export type VillageEngineEvent =
   | {
     type: "peer_connected";

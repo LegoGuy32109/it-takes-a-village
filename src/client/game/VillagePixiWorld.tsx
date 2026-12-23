@@ -736,8 +736,8 @@ export function VillagePixiWorld(
     let returnText: import("pixi.js").Text | null = null;
     const zones: TriviaZone[] = [];
     let clearZonesForCleanup = () => {};
-    let returnDelayTimer: number | null = null;
-    let returnCountdownTimer: number | null = null;
+    let returnDelayTimer: ReturnType<typeof setTimeout> | null = null;
+    let returnCountdownTimer: ReturnType<typeof setInterval> | null = null;
     let nextZoneId = 1;
     let elapsedSeconds = 0;
     let nextSpawnInSeconds = 2;

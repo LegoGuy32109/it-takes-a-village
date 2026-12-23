@@ -1,4 +1,4 @@
-import { qrcode } from "@libs/qrcode";
+import QRCode from "qrcode-svg";
 import {
   useCallback,
   useEffect,
@@ -6,13 +6,13 @@ import {
   useRef,
   useState,
 } from "preact/hooks";
-import { VillageController } from "../game/VillageController.tsx";
-import { VillagePixiWorld } from "../game/VillagePixiWorld.tsx";
+import { VillageController } from "./game/VillageController.tsx";
+import { VillagePixiWorld } from "./game/VillagePixiWorld.tsx";
 import {
   triggerErrorBuzz,
   triggerShortBuzz,
   triggerStrongBuzz,
-} from "../shared/haptics.ts";
+} from "./haptics.ts";
 import {
   buildVillageSnapshot,
   createVillageState,
@@ -26,8 +26,6 @@ import {
   GameStartedEnvelope,
   GameStartedPlayer,
   LobbyReturnEnvelope,
-  SignalClientMessage,
-  SignalServerMessage,
   SnapshotEnvelope,
   VillageClientRole,
   VillageGameSettings,
@@ -35,9 +33,10 @@ import {
   VillageSnapshot,
   VillageState,
 } from "../shared/types.ts";
+import type { RtcSignal } from "../shared/signaling.ts";
+import { openSignaling, type Signaling } from "./signaling.ts";
 
 interface VillageAppProps {
-  iceServers: RTCIceServer[];
   initialJoinCode: string;
 }
 
@@ -54,6 +53,7 @@ const PLAYER_COLORS = [
   0xfcfdcd,
 ];
 const PEER_DISCONNECT_GRACE_MS = 5000;
+const OFFER_IN_FLIGHT_MS = 5000;
 const TRANSIENT_ERROR_VISIBILITY_MS = 2500;
 const HEALTH_PING_INTERVAL_MS = 2500;
 const HEALTH_TIMEOUT_MS = 60_000;
@@ -383,6 +383,17 @@ function buildJoinLink(code: string): string {
   return url.toString();
 }
 
+function joinQrSvg(link: string): string {
+  return new QRCode({
+    content: link,
+    container: "svg-viewbox",
+    ecl: "M",
+    join: true,
+    padding: 4,
+    xmlDeclaration: false,
+  }).svg();
+}
+
 function makeSvgDataUrl(svg: string): string {
   if (!svg) return "";
   return `data:image/svg+xml;charset=utf-8,${
@@ -390,41 +401,6 @@ function makeSvgDataUrl(svg: string): string {
       svg.replace("<svg", '<svg preserveAspectRatio="xMidYMid meet"'),
     )
   }`;
-}
-
-function readBlobText(blob: Blob): Promise<string> {
-  if (typeof blob.text === "function") return blob.text();
-
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.addEventListener("load", () => {
-      resolve(typeof reader.result === "string" ? reader.result : "");
-    });
-    reader.addEventListener("error", () => {
-      reject(reader.error ?? new Error("Failed to read blob text."));
-    });
-    reader.readAsText(blob);
-  });
-}
-
-async function parseSignalMessageData(
-  data: unknown,
-): Promise<SignalServerMessage> {
-  if (typeof data === "string") return JSON.parse(data) as SignalServerMessage;
-  if (data instanceof Blob) {
-    return JSON.parse(await readBlobText(data)) as SignalServerMessage;
-  }
-  if (data instanceof ArrayBuffer) {
-    return JSON.parse(new TextDecoder().decode(new Uint8Array(data)));
-  }
-  if (ArrayBuffer.isView(data)) {
-    return JSON.parse(
-      new TextDecoder().decode(
-        new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-      ),
-    );
-  }
-  throw new Error("Unsupported websocket message data.");
 }
 
 function isSessionDescriptionPayload(
@@ -553,7 +529,7 @@ const PLACEHOLDER_DISPLAY_STATE = createVillageState(
 );
 
 export default function VillageApp(
-  { iceServers, initialJoinCode }: VillageAppProps,
+  { initialJoinCode }: VillageAppProps,
 ) {
   const [booted, setBooted] = useState(false);
   const [joinCode] = useState(initialJoinCode);
@@ -584,7 +560,6 @@ export default function VillageApp(
     VillageSnapshot | null
   >(null);
   const [resolvedRole, setResolvedRole] = useState<ControllerRole | null>(null);
-  const [connectAttempt, setConnectAttempt] = useState(0);
   const [controllerSanitized, setControllerSanitized] = useState(false);
   const [gamePhase, setGamePhase] = useState<"lobby" | "playing">("lobby");
   const [gamePlayers, setGamePlayers] = useState<GameStartedPlayer[]>([]);
@@ -596,7 +571,9 @@ export default function VillageApp(
   const gamePhaseRef = useRef<"lobby" | "playing">("lobby");
   const gamePlayersRef = useRef<GameStartedPlayer[]>([]);
   const gameInputsRef = useRef(new Map<string, VillagePlayerInput>());
-  const signalSocketRef = useRef<WebSocket | null>(null);
+  const signalingRef = useRef<Signaling | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>([]);
+  const offersStartedRef = useRef(new Map<string, number>());
   const peerConnectionsRef = useRef(new Map<string, RTCPeerConnection>());
   const peerChannelsRef = useRef(new Map<string, RTCDataChannel>());
   const peerParticipantIdsRef = useRef(new Map<string, string>());
@@ -606,11 +583,14 @@ export default function VillageApp(
     new Map<string, RTCIceCandidateInit[]>(),
   );
   const gameStateRef = useRef(displayState);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const peerDisconnectTimersRef = useRef(new Map<string, number>());
+  const peerDisconnectTimersRef = useRef(
+    new Map<string, ReturnType<typeof setTimeout>>(),
+  );
   const peerLastPongRef = useRef(new Map<string, number>());
-  const healthTimerRef = useRef<number | null>(null);
-  const transportErrorTimerRef = useRef<number | null>(null);
+  const healthTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const transportErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const connectionEpochRef = useRef(0);
   const isDisplayMode = mode === "display";
 
@@ -678,7 +658,6 @@ export default function VillageApp(
     debugLog("boot", {
       hasJoinCode: Boolean(joinCode),
       storedName: Boolean(storedName),
-      iceServerCount: iceServers.length,
     });
   }, [joinCode]);
 
@@ -797,9 +776,6 @@ export default function VillageApp(
 
   useEffect(() => {
     return () => {
-      if (reconnectTimerRef.current !== null) {
-        globalThis.clearTimeout(reconnectTimerRef.current);
-      }
       if (transportErrorTimerRef.current !== null) {
         globalThis.clearTimeout(transportErrorTimerRef.current);
       }
@@ -809,7 +785,7 @@ export default function VillageApp(
       if (healthTimerRef.current !== null) {
         globalThis.clearInterval(healthTimerRef.current);
       }
-      signalSocketRef.current?.close();
+      signalingRef.current?.close();
       for (const channel of peerChannelsRef.current.values()) channel.close();
       for (const connection of peerConnectionsRef.current.values()) {
         connection.close();
@@ -826,7 +802,7 @@ export default function VillageApp(
     [displayState.joinCode],
   );
   const joinQr = useMemo(
-    () => makeSvgDataUrl(qrcode(joinLink, { output: "svg" })),
+    () => makeSvgDataUrl(joinQrSvg(joinLink)),
     [joinLink],
   );
   const host = displaySnapshot.hostParticipantId
@@ -871,7 +847,7 @@ export default function VillageApp(
 
   function clearTransientConnectionDetail() {
     setConnectionDetail(
-      iceServers.length === 0
+      iceServersRef.current.length === 0
         ? "No ICE servers configured; direct network path only."
         : "",
     );
@@ -954,7 +930,7 @@ export default function VillageApp(
       peerConnectionCount: peerConnectionsRef.current.size,
     });
 
-    const socketToClose = signalSocketRef.current;
+    const signalingToClose = signalingRef.current;
     const channelsToClose = [...peerChannelsRef.current.values()];
     const connectionsToClose = [...peerConnectionsRef.current.values()];
     for (const channel of channelsToClose) {
@@ -979,10 +955,6 @@ export default function VillageApp(
     setParticipantId(nextParticipantId);
     writeStoredValue(PARTICIPANT_ID_STORAGE_KEY, nextParticipantId);
 
-    if (reconnectTimerRef.current !== null) {
-      globalThis.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
     if (transportErrorTimerRef.current !== null) {
       globalThis.clearTimeout(transportErrorTimerRef.current);
       transportErrorTimerRef.current = null;
@@ -992,9 +964,9 @@ export default function VillageApp(
     }
     peerDisconnectTimersRef.current.clear();
 
-    signalSocketRef.current = null;
+    signalingRef.current = null;
     globalThis.setTimeout(() => {
-      socketToClose?.close();
+      signalingToClose?.close();
       for (const channel of channelsToClose) channel.close();
       for (const connection of connectionsToClose) connection.close();
     }, 120);
@@ -1026,25 +998,12 @@ export default function VillageApp(
     }
   }
 
-  function sendSignalMessage(message: SignalClientMessage) {
-    const socket = signalSocketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      debugLog("signal_send_skipped_socket_not_open", {
-        messageType: message.type,
-        readyState: socket?.readyState ?? "missing",
-      });
-      return;
-    }
+  function sendSignal(peerId: string, signal: RtcSignal) {
     debugLog("signal_send", {
-      messageType: message.type,
-      targetClientId: message.type === "signal"
-        ? shortId(message.targetClientId)
-        : undefined,
-      payloadKind: message.type === "signal"
-        ? signalPayloadKind(message.payload)
-        : undefined,
+      targetClientId: shortId(peerId),
+      payloadKind: signalPayloadKind(signal),
     });
-    socket.send(JSON.stringify(message));
+    signalingRef.current?.send(peerId, signal);
   }
 
   function sendControllerEnvelope(envelope: ControllerEnvelope) {
@@ -1226,7 +1185,7 @@ export default function VillageApp(
 
   function cleanupPeer(
     clientId: string,
-    options: { removeParticipant?: boolean } = {},
+    options: { removeParticipant?: boolean; rejoin?: boolean } = {},
   ) {
     clearPeerDisconnectTimer(clientId);
     debugLog("cleanup_peer", {
@@ -1250,6 +1209,13 @@ export default function VillageApp(
     pendingCandidatesRef.current.delete(clientId);
     peerRolesRef.current.delete(clientId);
     peerLastPongRef.current.delete(clientId);
+    offersStartedRef.current.delete(clientId);
+
+    if (!isDisplayMode && options.rejoin !== false) {
+      setSignalStatus("Waiting for display");
+      setControllerSnapshot(null);
+      signalingRef.current?.hello();
+    }
 
     const participantIdForPeer = peerParticipantIdsRef.current.get(clientId);
     if (participantIdForPeer) {
@@ -1314,14 +1280,15 @@ export default function VillageApp(
         peerId: shortId(peerId),
         label: channel.label,
       });
+      // A replaced channel closes after its successor is in place.
+      if (peerChannelsRef.current.get(peerId) !== channel) return;
       peerChannelsRef.current.delete(peerId);
       if (!isDisplayMode) {
-        setSignalStatus("Waiting for display");
-        setControllerSnapshot(null);
         reportTransportDiagnostic("Realtime data channel closed.", {
           peerId: shortId(peerId),
           label: channel.label,
         });
+        cleanupPeer(peerId);
       }
     });
 
@@ -1541,10 +1508,12 @@ export default function VillageApp(
 
     debugLog("display_peer_connection_create", {
       peerId: shortId(targetClientId),
-      iceServerCount: iceServers.length,
+      iceServerCount: iceServersRef.current.length,
     });
     const epoch = connectionEpochRef.current;
-    const connection = new RTCPeerConnection({ iceServers });
+    const connection = new RTCPeerConnection({
+      iceServers: iceServersRef.current,
+    });
     const channel = connection.createDataChannel("village-control", {
       ordered: true,
     });
@@ -1561,11 +1530,7 @@ export default function VillageApp(
         peerId: shortId(targetClientId),
         payloadKind: signalPayloadKind(event.candidate.toJSON()),
       });
-      sendSignalMessage({
-        type: "signal",
-        targetClientId,
-        payload: event.candidate.toJSON(),
-      });
+      sendSignal(targetClientId, event.candidate.toJSON());
     });
 
     connection.addEventListener("icecandidateerror", (event) => {
@@ -1650,11 +1615,7 @@ export default function VillageApp(
           !connection.localDescription ||
           !isActivePeerConnection(targetClientId, connection, epoch)
         ) return;
-        sendSignalMessage({
-          type: "signal",
-          targetClientId,
-          payload: connection.localDescription.toJSON(),
-        });
+        sendSignal(targetClientId, connection.localDescription.toJSON());
       })
       .catch((error) => {
         if (!isActivePeerConnection(targetClientId, connection, epoch)) return;
@@ -1684,10 +1645,12 @@ export default function VillageApp(
 
     debugLog("controller_peer_connection_create", {
       peerId: shortId(displayClientId),
-      iceServerCount: iceServers.length,
+      iceServerCount: iceServersRef.current.length,
     });
     const epoch = connectionEpochRef.current;
-    const connection = new RTCPeerConnection({ iceServers });
+    const connection = new RTCPeerConnection({
+      iceServers: iceServersRef.current,
+    });
     peerConnectionsRef.current.set(displayClientId, connection);
 
     connection.addEventListener("icecandidate", (event) => {
@@ -1702,11 +1665,7 @@ export default function VillageApp(
         peerId: shortId(displayClientId),
         payloadKind: signalPayloadKind(event.candidate.toJSON()),
       });
-      sendSignalMessage({
-        type: "signal",
-        targetClientId: displayClientId,
-        payload: event.candidate.toJSON(),
-      });
+      sendSignal(displayClientId, event.candidate.toJSON());
     });
 
     connection.addEventListener("icecandidateerror", (event) => {
@@ -1783,266 +1742,230 @@ export default function VillageApp(
     return connection;
   }
 
-  function handleSignalMessage(message: SignalServerMessage) {
-    switch (message.type) {
-      case "signal_ready":
-        debugLog("signal_ready", {
-          role: message.role,
-          sessionId: message.sessionId,
-          peers: message.peers.map((peer) => ({
-            clientId: shortId(peer.clientId),
-            kind: peer.kind,
-            role: peer.role,
-          })),
-        });
-        clearVisibleTransportError();
-        clearTransientConnectionDetail();
-        setSignalStatus(
-          message.role === "display" ? "Room open" : "Signal ready",
-        );
-        setMode(message.role);
-        if (message.role === "host" || message.role === "player") {
-          setResolvedRole(message.role);
-        }
-        if (message.role === "display") {
-          for (const peer of message.peers) {
-            if (peer.kind === "controller" && peer.role) {
-              peerRolesRef.current.set(peer.clientId, peer.role);
-              createDisplayPeerConnection(peer.clientId);
-            }
-          }
-        }
-        return;
-      case "peer_joined":
-        debugLog("peer_joined", {
-          peer: {
-            clientId: shortId(message.peer.clientId),
-            kind: message.peer.kind,
-            role: message.peer.role,
-          },
-        });
-        if (
-          isDisplayMode && message.peer.kind === "controller" &&
-          message.peer.role
-        ) {
-          peerRolesRef.current.set(message.peer.clientId, message.peer.role);
-          createDisplayPeerConnection(message.peer.clientId);
-        }
-        return;
-      case "peer_left":
-        debugLog("peer_left", { peerId: shortId(message.clientId) });
-        cleanupPeer(message.clientId);
-        return;
-      case "signal": {
-        debugLog("signal_received", {
-          fromClientId: shortId(message.fromClientId),
-          payloadKind: signalPayloadKind(message.payload),
-        });
-        if (isDisplayMode) {
-          const connection = peerConnectionsRef.current.get(
-            message.fromClientId,
-          );
-          if (!connection) return;
-          const epoch = connectionEpochRef.current;
-          if (isSessionDescriptionPayload(message.payload)) {
-            debugLog("display_apply_remote_description", {
-              peerId: shortId(message.fromClientId),
-              type: message.payload.type,
-            });
-            connection.setRemoteDescription(message.payload)
-              .then(() => {
-                if (
-                  !isActivePeerConnection(
-                    message.fromClientId,
-                    connection,
-                    epoch,
-                  )
-                ) return;
-                return flushPendingCandidates(
-                  message.fromClientId,
-                  connection,
-                  epoch,
-                );
-              })
-              .catch((error) => {
-                if (
-                  !isActivePeerConnection(
-                    message.fromClientId,
-                    connection,
-                    epoch,
-                  )
-                ) return;
-                reportTransportDiagnostic(
-                  "Failed to apply controller answer.",
-                  {
-                    peerId: shortId(message.fromClientId),
-                    signalingState: connection.signalingState,
-                    error: error instanceof Error
-                      ? error.message
-                      : String(error),
-                  },
-                );
-              });
-            return;
-          }
-          addIceCandidateWhenReady(
-            message.fromClientId,
-            connection,
-            message.payload,
-            epoch,
-          ).catch((error) =>
-            reportTransportDiagnostic("Failed to add controller ICE.", {
-              peerId: shortId(message.fromClientId),
-              payloadKind: signalPayloadKind(message.payload),
-              error: error instanceof Error ? error.message : String(error),
-            })
-          );
-          return;
-        }
+  /** A phone says hello until it gets an offer, so each hello may be a repeat. */
+  function answerHello(peerId: string) {
+    const startedAt = offersStartedRef.current.get(peerId) ?? 0;
+    if (
+      peerConnectionsRef.current.has(peerId) &&
+      Date.now() - startedAt < OFFER_IN_FLIGHT_MS
+    ) return;
 
-        const connection = createControllerPeerConnection(message.fromClientId);
-        const epoch = connectionEpochRef.current;
-        if (isSessionDescriptionPayload(message.payload)) {
-          if (message.payload.type === "offer") {
-            debugLog("controller_apply_offer", {
-              peerId: shortId(message.fromClientId),
-            });
-            connection.setRemoteDescription(message.payload)
-              .then(() => {
-                if (
-                  !isActivePeerConnection(
-                    message.fromClientId,
-                    connection,
-                    epoch,
-                  )
-                ) return;
-                return flushPendingCandidates(
-                  message.fromClientId,
-                  connection,
-                  epoch,
-                );
-              })
-              .then(() => {
-                if (
-                  !isActivePeerConnection(
-                    message.fromClientId,
-                    connection,
-                    epoch,
-                  )
-                ) return;
-                return connection.createAnswer();
-              })
-              .then((answer) => {
-                if (!answer) return;
-                debugLog("controller_answer_created", {
-                  peerId: shortId(message.fromClientId),
-                });
-                return answer;
-              })
-              .then((answer) => {
-                if (
-                  !answer ||
-                  !isActivePeerConnection(
-                    message.fromClientId,
-                    connection,
-                    epoch,
-                  )
-                ) return;
-                return connection.setLocalDescription(answer);
-              })
-              .then(() => {
-                if (
-                  !connection.localDescription ||
-                  !isActivePeerConnection(
-                    message.fromClientId,
-                    connection,
-                    epoch,
-                  )
-                ) return;
-                sendSignalMessage({
-                  type: "signal",
-                  targetClientId: message.fromClientId,
-                  payload: connection.localDescription.toJSON(),
-                });
-              })
-              .catch((error) => {
-                if (
-                  !isActivePeerConnection(
-                    message.fromClientId,
-                    connection,
-                    epoch,
-                  )
-                ) return;
-                reportTransportDiagnostic("Failed to answer display offer.", {
-                  peerId: shortId(message.fromClientId),
-                  signalingState: connection.signalingState,
-                  error: error instanceof Error ? error.message : String(error),
-                });
-              });
-            return;
-          }
-          debugLog("controller_apply_remote_description", {
-            peerId: shortId(message.fromClientId),
-            type: message.payload.type,
-          });
-          connection.setRemoteDescription(message.payload)
-            .then(() => {
-              if (
-                !isActivePeerConnection(
-                  message.fromClientId,
-                  connection,
-                  epoch,
-                )
-              ) return;
-              return flushPendingCandidates(
-                message.fromClientId,
+    debugLog("peer_joined", { peerId: shortId(peerId) });
+    // The phone has no connection when it says hello, so an older one is dead.
+    if (peerConnectionsRef.current.has(peerId)) cleanupPeer(peerId);
+    offersStartedRef.current.set(peerId, Date.now());
+    peerRolesRef.current.set(peerId, "player");
+    createDisplayPeerConnection(peerId);
+  }
+
+  function handleRtcSignal(peerId: string, signal: RtcSignal) {
+    debugLog("signal_received", {
+      fromClientId: shortId(peerId),
+      payloadKind: signalPayloadKind(signal),
+    });
+    if (isDisplayMode) {
+      const connection = peerConnectionsRef.current.get(
+        peerId,
+      );
+      if (!connection) return;
+      const epoch = connectionEpochRef.current;
+      if (isSessionDescriptionPayload(signal)) {
+        debugLog("display_apply_remote_description", {
+          peerId: shortId(peerId),
+          type: signal.type,
+        });
+        connection.setRemoteDescription(signal)
+          .then(() => {
+            if (
+              !isActivePeerConnection(
+                peerId,
                 connection,
                 epoch,
-              );
-            })
-            .catch((error) => {
-              if (
-                !isActivePeerConnection(
-                  message.fromClientId,
-                  connection,
-                  epoch,
-                )
-              ) return;
-              reportTransportDiagnostic("Failed to apply display session.", {
-                peerId: shortId(message.fromClientId),
-                signalingState: connection.signalingState,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
-          return;
-        }
-
-        addIceCandidateWhenReady(
-          message.fromClientId,
-          connection,
-          message.payload,
-          epoch,
-        ).catch((error) =>
-          reportTransportDiagnostic("Failed to add display ICE.", {
-            peerId: shortId(message.fromClientId),
-            payloadKind: signalPayloadKind(message.payload),
-            error: error instanceof Error ? error.message : String(error),
+              )
+            ) return;
+            return flushPendingCandidates(
+              peerId,
+              connection,
+              epoch,
+            );
           })
-        );
+          .catch((error) => {
+            if (
+              !isActivePeerConnection(
+                peerId,
+                connection,
+                epoch,
+              )
+            ) return;
+            reportTransportDiagnostic(
+              "Failed to apply controller answer.",
+              {
+                peerId: shortId(peerId),
+                signalingState: connection.signalingState,
+                error: error instanceof Error
+                  ? error.message
+                  : String(error),
+              },
+            );
+          });
         return;
       }
-      case "error":
-        debugLog("signal_error_message", { error: message.error });
-        reportTransportDiagnostic(message.error, {}, { showImmediately: true });
-        return;
+      addIceCandidateWhenReady(
+        peerId,
+        connection,
+        signal,
+        epoch,
+      ).catch((error) =>
+        reportTransportDiagnostic("Failed to add controller ICE.", {
+          peerId: shortId(peerId),
+          payloadKind: signalPayloadKind(signal),
+          error: error instanceof Error ? error.message : String(error),
+        })
+      );
+      return;
     }
+
+    // A second offer means that the display gave up on the first one.
+    if (
+      isSessionDescriptionPayload(signal) && signal.type === "offer" &&
+      peerConnectionsRef.current.get(peerId)?.remoteDescription
+    ) {
+      cleanupPeer(peerId, { rejoin: false });
+    }
+    const connection = createControllerPeerConnection(peerId);
+    const epoch = connectionEpochRef.current;
+    if (isSessionDescriptionPayload(signal)) {
+      if (signal.type === "offer") {
+        debugLog("controller_apply_offer", {
+          peerId: shortId(peerId),
+        });
+        connection.setRemoteDescription(signal)
+          .then(() => {
+            if (
+              !isActivePeerConnection(
+                peerId,
+                connection,
+                epoch,
+              )
+            ) return;
+            return flushPendingCandidates(
+              peerId,
+              connection,
+              epoch,
+            );
+          })
+          .then(() => {
+            if (
+              !isActivePeerConnection(
+                peerId,
+                connection,
+                epoch,
+              )
+            ) return;
+            return connection.createAnswer();
+          })
+          .then((answer) => {
+            if (!answer) return;
+            debugLog("controller_answer_created", {
+              peerId: shortId(peerId),
+            });
+            return answer;
+          })
+          .then((answer) => {
+            if (
+              !answer ||
+              !isActivePeerConnection(
+                peerId,
+                connection,
+                epoch,
+              )
+            ) return;
+            return connection.setLocalDescription(answer);
+          })
+          .then(() => {
+            if (
+              !connection.localDescription ||
+              !isActivePeerConnection(
+                peerId,
+                connection,
+                epoch,
+              )
+            ) return;
+            sendSignal(
+              peerId,
+              connection.localDescription.toJSON(),
+            );
+          })
+          .catch((error) => {
+            if (
+              !isActivePeerConnection(
+                peerId,
+                connection,
+                epoch,
+              )
+            ) return;
+            reportTransportDiagnostic("Failed to answer display offer.", {
+              peerId: shortId(peerId),
+              signalingState: connection.signalingState,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        return;
+      }
+      debugLog("controller_apply_remote_description", {
+        peerId: shortId(peerId),
+        type: signal.type,
+      });
+      connection.setRemoteDescription(signal)
+        .then(() => {
+          if (
+            !isActivePeerConnection(
+              peerId,
+              connection,
+              epoch,
+            )
+          ) return;
+          return flushPendingCandidates(
+            peerId,
+            connection,
+            epoch,
+          );
+        })
+        .catch((error) => {
+          if (
+            !isActivePeerConnection(
+              peerId,
+              connection,
+              epoch,
+            )
+          ) return;
+          reportTransportDiagnostic("Failed to apply display session.", {
+            peerId: shortId(peerId),
+            signalingState: connection.signalingState,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      return;
+    }
+
+    addIceCandidateWhenReady(
+      peerId,
+      connection,
+      signal,
+      epoch,
+    ).catch((error) =>
+      reportTransportDiagnostic("Failed to add display ICE.", {
+        peerId: shortId(peerId),
+        payloadKind: signalPayloadKind(signal),
+        error: error instanceof Error ? error.message : String(error),
+      })
+    );
   }
 
   useEffect(() => {
     if (!booted || (!isDisplayMode && (!joinCode || controllerSanitized))) {
       return;
     }
-    let disposed = false;
     connectionEpochRef.current += 1;
     const epoch = connectionEpochRef.current;
 
@@ -2050,7 +1973,6 @@ export default function VillageApp(
     clearVisibleTransportError();
     clearTransientConnectionDetail();
 
-    signalSocketRef.current?.close();
     for (const channel of peerChannelsRef.current.values()) channel.close();
     for (const connection of peerConnectionsRef.current.values()) {
       connection.close();
@@ -2066,110 +1988,70 @@ export default function VillageApp(
     peerRolesRef.current.clear();
     peerLastPongRef.current.clear();
     pendingCandidatesRef.current.clear();
+    offersStartedRef.current.clear();
 
-    const socketProtocol = globalThis.location.protocol === "https:"
-      ? "wss:"
-      : "ws:";
-    const signalUrl = new URL(
-      `${socketProtocol}//${globalThis.location.host}/api/village/signal`,
-    );
-    signalUrl.searchParams.set("clientId", clientIdRef.current);
-    if (isDisplayMode) {
-      signalUrl.searchParams.set("kind", "display");
-      signalUrl.searchParams.set("session", displayState.sessionId);
-      signalUrl.searchParams.set("code", displayState.joinCode);
-    } else {
-      signalUrl.searchParams.set("kind", "controller");
-      signalUrl.searchParams.set("code", joinCode);
-    }
-
-    debugLog("websocket_connect", {
-      url: `${signalUrl.protocol}//${signalUrl.host}${signalUrl.pathname}`,
+    const signaling = openSignaling({
       kind: isDisplayMode ? "display" : "controller",
-      sessionId: isDisplayMode ? displayState.sessionId : undefined,
-      code: joinCode ? `****${joinCode.slice(-2)}` : undefined,
-      iceServerCount: iceServers.length,
-    });
-    if (iceServers.length === 0) {
-      const detail = "No ICE servers configured; direct network path only.";
-      debugLog("transport_diagnostic", { message: detail });
-      setConnectionDetail(detail);
-    }
-    const socket = new WebSocket(signalUrl);
-    signalSocketRef.current = socket;
-
-    socket.addEventListener("open", () => {
-      if (disposed || connectionEpochRef.current !== epoch) return;
-      clearVisibleTransportError();
-      clearTransientConnectionDetail();
-      debugLog("websocket_open", {
-        kind: isDisplayMode ? "display" : "controller",
-      });
-      setSignalStatus(isDisplayMode ? "Room open" : "Waiting for display");
-      if (isDisplayMode) {
-        sendSignalMessage({
-          type: "register_room",
-          sessionId: displayState.sessionId,
-          joinCode: displayState.joinCode,
-        });
-      }
-    });
-
-    socket.addEventListener("message", (event) => {
-      if (disposed || connectionEpochRef.current !== epoch) return;
-      debugLog("websocket_message", {
-        dataType: typeof event.data,
-        byteLength: typeof event.data === "string" ? event.data.length : null,
-      });
-      parseSignalMessageData(event.data)
-        .then((message) => {
-          if (!disposed && connectionEpochRef.current === epoch) {
-            handleSignalMessage(message);
-          }
-        })
-        .catch((error) => {
-          if (disposed || connectionEpochRef.current !== epoch) return;
-          reportTransportDiagnostic(
-            "Realtime signaling returned invalid data.",
-            { error: error instanceof Error ? error.message : String(error) },
-            { showImmediately: true },
-          );
-        });
-    });
-
-    socket.addEventListener("close", () => {
-      debugLog("websocket_close");
-      if (disposed || connectionEpochRef.current !== epoch) return;
-      setSignalStatus("Disconnected");
-      if (!isDisplayMode) setControllerSnapshot(null);
-      if (reconnectTimerRef.current !== null) {
-        globalThis.clearTimeout(reconnectTimerRef.current);
-      }
-      reconnectTimerRef.current = globalThis.setTimeout(() => {
+      code: isDisplayMode ? displayState.joinCode : joinCode,
+      clientId: clientIdRef.current,
+      onTicket(ticket) {
+        if (connectionEpochRef.current !== epoch) return;
+        iceServersRef.current = ticket.iceServers;
+        clearTransientConnectionDetail();
+      },
+      onOpen() {
+        if (connectionEpochRef.current !== epoch) return;
+        clearVisibleTransportError();
+        clearTransientConnectionDetail();
+        if (isDisplayMode) {
+          setSignalStatus("Room open");
+        } else if (peerChannelsRef.current.size === 0) {
+          setSignalStatus("Waiting for display");
+        }
+      },
+      onClose() {
+        debugLog("signaling_closed");
+        // Open WebRTC channels carry on without signaling.
+        if (
+          connectionEpochRef.current !== epoch ||
+          peerChannelsRef.current.size > 0
+        ) return;
         setSignalStatus("Reconnecting...");
-        setConnectAttempt((current) => current + 1);
-      }, Math.min(8000, 1200 + connectAttempt * 600));
+      },
+      onError(error) {
+        if (connectionEpochRef.current !== epoch) return;
+        reportTransportDiagnostic("Realtime signaling failed.", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+      onHello(peerId) {
+        if (connectionEpochRef.current === epoch) answerHello(peerId);
+      },
+      onSignal(peerId, signal) {
+        if (connectionEpochRef.current === epoch) {
+          handleRtcSignal(peerId, signal);
+        }
+      },
+      onNoRoom() {
+        if (connectionEpochRef.current !== epoch) return;
+        reportTransportDiagnostic(
+          "No display has answered this code yet.",
+          {},
+          { showImmediately: true },
+        );
+      },
     });
-
-    socket.addEventListener("error", () => {
-      debugLog("websocket_error");
-      if (disposed || connectionEpochRef.current !== epoch) return;
-      reportTransportDiagnostic("Realtime signaling failed.", {
-        readyState: socket.readyState,
-      });
-    });
+    signalingRef.current = signaling;
 
     return () => {
-      disposed = true;
-      socket.close();
+      signaling.close();
+      if (signalingRef.current === signaling) signalingRef.current = null;
     };
   }, [
     booted,
-    connectAttempt,
     controllerSanitized,
     displayState.joinCode,
     displayState.sessionId,
-    iceServers,
     isDisplayMode,
     joinCode,
   ]);

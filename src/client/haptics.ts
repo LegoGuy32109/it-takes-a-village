@@ -1,4 +1,4 @@
-type WebHapticsModule = typeof import("npm:web-haptics@0.0.6");
+type WebHapticsModule = typeof import("web-haptics");
 type WebHapticsInstance = InstanceType<WebHapticsModule["WebHaptics"]>;
 
 let hapticsPromise: Promise<WebHapticsInstance | null> | null = null;
@@ -6,7 +6,7 @@ let hapticsPromise: Promise<WebHapticsInstance | null> | null = null;
 function getHapticsPromise() {
   if (hapticsPromise) return hapticsPromise;
 
-  hapticsPromise = import("npm:web-haptics@0.0.6")
+  hapticsPromise = import("web-haptics")
     .then(({ WebHaptics }) => new WebHaptics())
     .catch(() => null);
 
