@@ -55,6 +55,7 @@ test("a phone joins, names itself, starts the game and returns after a reload", 
   await phone.page.reload();
   await phone.page.getByText("Host Controller").waitFor();
   await display.page.getByText("Host controller connected.").waitFor();
+  expect(await phone.page.getByLabel("Host name").inputValue()).toBe("Avery");
 
   await phone.page.getByRole("button", { name: /start/i }).click();
   await phone.page.getByLabel("Movement joystick").waitFor();

@@ -712,11 +712,6 @@ export default function VillageApp(
   }, [booted, gamePhase, isDisplayMode]);
 
   useEffect(() => {
-    if (!booted) return;
-    writeStoredValue(PARTICIPANT_NAME_STORAGE_KEY, participantName);
-  }, [booted, participantName]);
-
-  useEffect(() => {
     if (!booted || !isDisplayMode) return;
     writeStoredValue(
       GAME_SETTINGS_STORAGE_KEY,
@@ -2068,6 +2063,8 @@ export default function VillageApp(
     });
     setDraftName(nextName);
     setParticipantName(nextName);
+    // Stored at once, so that a reload straight after saving keeps the name.
+    writeStoredValue(PARTICIPANT_NAME_STORAGE_KEY, nextName);
     if (!isDisplayMode) {
       sendControllerEnvelope({
         kind: "controller_event",
